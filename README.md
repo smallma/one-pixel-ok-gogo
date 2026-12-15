@@ -1,123 +1,53 @@
 # OnePixelOkGoGo
 
-> one-pixel-ok-gogo overlay & smart guides — right inside your browser.
+**English** · [繁體中文](docs/README-zh-TW.md) · [日本語](docs/README-ja.md) · [Français](docs/README-fr.md)
 
-[English](docs/README-en.md) · [繁體中文](docs/README-zh-TW.md) · [日本語](docs/README-ja.md) · [Français](docs/README-fr.md)
+## Is that button 2 px too low?
 
+Overlay a Figma export or screenshot on your live page in Chrome. Fade it in, line up the edges, and measure the gap before you touch the CSS.
 
-# OnePixelOkGoGo
+**[Install from the Chrome Web Store](https://chromewebstore.google.com/detail/onepixelokgogo/mgojihpngfjnhidaeoeedjbkcegddcdc)** · [See it in action](docs/screenshots/quickstart.gif)
 
-> **one-pixel-ok-gogo overlay & smart guides — right inside your browser.**
->
-> Overlay your design mock on the live page, nudge it pixel-by-pixel until it matches. Never again toggle between Figma and Chrome.
+![Two horizontal guides mark a 24 px gap above the button. A vertical guide checks the left edge.](docs/screenshots/measure.png)
 
-![Hero](./docs/screenshots/hero.png)
-<!-- Screenshot: popup open, page with overlay layer + two guides showing spacing -->
+## Check a layout in one tab
 
----
+1. Open the page at the design width and click the **OnePixelOkGoGo** toolbar icon. In **Layers**, drop an image onto the panel or choose **Upload** or **Paste**.
+2. Set **Opacity** to 50%. For a 2× export, start with **Scale** at `0.5`. Align the card’s top-left corner with the reference, then lock the layer.
+3. Toggle the layer to spot a shift. In **Guides**, add two **+ Horizontal** lines and drag them to the edges you want to compare. Adjacent parallel guides show the distance automatically.
 
-## Why?
+> In the example, the guides sit at 536 and 560 px. If the spec calls for 22 px, you can report **“24 px above the button, 2 px too much.”**
 
-You know the drill — designer says "2px off", "spacing's wrong", "font slipped a bit."
-This extension lets you **overlay the design mock directly on the live page**, then nudge it pixel-by-pixel until it matches.
+## Tools for the next review
 
-| Pain | Fix |
-|------|-----|
-| Tab-toggling between Figma and Chrome | **Semi-transparent layers right on the page** |
-| Spacing isn't a multiple of 8? | **Drop two guides, auto spacing label** |
-| Aligning multiple regions | **Multiple layers, independently show/lock** |
-| Adjusting takes too many clicks | **1px / 10px arrow-key nudges** |
+- **Layers** — Compare up to 50 layers. Show, lock or invert each one independently. Align to the viewport edges or center, then fine-tune X and Y as you drag.
+- **Guides** — Move the panel out of the way. It stays within reach when you resize the window. Change guide color, width and line style to suit the page.
+- **Local storage** — Each tab keeps its own images and guides in local browser storage. Reload to keep working. Closing the tab triggers cleanup. If a save fails, click the warning to retry.
 
-## Features
+## Keyboard shortcuts
 
-### 1. Layers — overlay design mocks
+In **Layers**, select a visible, unlocked layer. Locking prevents dragging, nudging, alignment and scaling. Text fields keep their usual keys.
 
-![Layers](./docs/screenshots/layers.png)
+| macOS | Windows / Linux | Action |
+| --- | --- | --- |
+| ↑ ↓ ← → / ⇧ + ↑ ↓ ← → | ↑ ↓ ← → / Shift + ↑ ↓ ← → | Move 1 px / 10 px with Shift |
+| ⌥ S / ⌥ C | Alt+S / Alt+C | Show or hide / lock or unlock the selected layer |
+| ⌥ I | Alt+I | Invert layer colors |
+| ⌥⌘ S / ⌥⌘ C | Ctrl+Alt+S / Ctrl+Alt+C | In Guides, show or hide / lock or unlock guides |
 
-- Upload / paste / drag-drop image files (up to 50)
-- Live opacity, scale, X/Y inputs
-- **5-direction snap**: top / bottom / left / right / center to current viewport
-- **Drag + arrow-key** nudging (1px or Shift+10px)
-- Per-layer **show / lock / delete**
+## Try the latest source
 
-### 2. Guides — measure spacing
+Clone the repository or extract the ZIP. Open `chrome://extensions`, enable **Developer mode**, choose **Load unpacked** and select the folder containing `manifest.json`. After updates, reload the extension and refresh the page. Store releases may differ.
 
-![Guides](./docs/screenshots/guides.png)
+Run the interaction tests with Node.js, Playwright and its Chromium installed. Set `NODE_PATH` to the shared `node_modules` directory if needed. The tests use a temporary browser profile and a local page.
 
-- Add **horizontal or vertical** guide lines with one click
-- **Drag** them anywhere on the viewport
-- **Auto spacing label** between same-axis guides
-- Global style: width / style (dashed / solid / dotted / double) / color
-- **Show / Lock** toggle to prevent accidents
-
-### 3. Floating panel
-
-![Panel](./docs/screenshots/panel.png)
-
-- **Draggable injected sidebar**
-- Two tabs: **Layers** & **Guides**
-- Move it out of the way anytime
-
-## Shortcuts
-
-| Key | Action |
-|-----|--------|
-| **⌥⌘S / Alt+Ctrl+S** (Guides tab) | Toggle guides visibility |
-| **⌥⌘C / Alt+Ctrl+C** (Guides tab) | Toggle guides lock |
-| **⌥S / Alt+S** | Toggle current layer visibility |
-| **⌥C / Alt+C** | Toggle current layer lock |
-| **↑ ↓ ← →** | Move layer 1px |
-| **Shift + ↑↓←→** | Move layer 10px |
-
-## Install
-
-> Available on Chrome Web Store — install instantly:
-
-[**OnePixelOkGoGo — Chrome Web Store**](https://chromewebstore.google.com/detail/onepixelokgogo/mgojihpngfjnhidaeoeedjbkcegddcdc)
-
-Or load as unpacked extension:
-
-1. Download / clone this repo
-2. Open Chrome → `chrome://extensions`
-3. Toggle **Developer mode** (top-right)
-4. Click **Load unpacked** → select the project folder
-5. Pin the icon to your toolbar
-
-## Quick Start
-
-1. Click the **OnePixelOkGoGo icon** — floating panel appears
-2. In **Layers** tab, paste / drop the design mock
-3. Set opacity to 50%, use ↑↓←→ to align with the page
-4. Switch to **Guides** tab, hit "+ Horizontal", drag to where you want
-5. Add another — **spacing between them is shown automatically**
-
-![Quickstart](./docs/screenshots/quickstart.gif)
-
-## Who's it for
-
-- **Frontend devs** — one-pixel-ok-gogo implementation, locale alignment, responsive QA
-- **UI/UX designers** — visual QA against the design spec
-- **QA engineers** — screenshot diffing, visual regression repro
-- **Content editors** — verify layout & margins
-
-## Roadmap
-
-- [ ] Guide groups (named, switchable)
-- [ ] Import / export guide presets
-- [ ] Lock layer aspect ratio
-- [ ] Snap-to-guide alignment
-- [x] Chrome Web Store release
-
-## Support / Donate
-
-If this saved you time, a coffee keeps it alive 🙏
-
-[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/P5P01YOURH)
-
-## Feedback
-
-Issues / PRs / DMs welcome.
+```sh
+node --check content.js
+node tests/interaction.cjs
+```
 
 ---
 
-[← Back to main README](README.md)
+[Privacy](PRIVACY.md) · [Report an issue](https://github.com/smallma/one-pixel-ok-gogo/issues)
+
+If this helped you catch a layout bug, star the project or share it with your team.
