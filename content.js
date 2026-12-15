@@ -7,7 +7,21 @@
 (function () {
   'use strict';
 
-  let STORAGE_KEY = 'pp_data';
+  // Installation can race with Chrome's automatic content-script injection.
+  if (globalThis.__onePixelLoaded) return;
+  globalThis.__onePixelLoaded = true;
+
+  let STORAGE_KEY;
+  const WRITER_ID = crypto.randomUUID();
+  let saveTimer;
+  let savePending = false;
+  let writeInFlight = false;
+  let saveError = '';
+  let stateLoaded = false;
+  let revision = 0;
+  let endDrag = null;
+  let layerListSignature = '';
+  let guideListSignature = '';
   const MAX_LAYERS = 50;
 
   let state = {
@@ -30,27 +44,28 @@
   let panelInitPromise = null;
   let activeTab = 'layers';
 
-  // Drag state
-  let isDragging = false;
-  let dragStartX = 0;
-  let dragStartY = 0;
-  let dragLayerOffsetX = 0;
-  let dragLayerOffsetY = 0;
-  let dragLayerIndex = -1;
-  let isDraggingGuide = false;
-  let dragGuideId = null;
-
   /* ---------- Init ---------- */
-  function init() {
+  async function init() {
     createContainer();
     createGuidesContainer();
-    loadState();
+    await loadState();
     setupKeyboard();
     setupMessageListener();
     setupStorageListener();
     setupPasteListener();
     window.addEventListener('resize', () => {
-      if (!isDraggingGuide) renderGuides();
+      endDrag?.();
+      clampPanel();
+      renderOverlays();
+    });
+    window.addEventListener('pagehide', () => { endDrag?.(); flushState(true); });
+    window.addEventListener('pageshow', (event) => { if (event.persisted) loadState(); });
+    window.addEventListener('blur', flushState);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        endDrag?.();
+        flushState();
+      }
     });
   }
 
@@ -71,17 +86,21 @@
   }
 
   /* ---------- State I/O ---------- */
-  function loadState() {
-    chrome.storage.local.get(STORAGE_KEY, (data) => {
-      if (chrome.runtime.lastError) return;
-      if (data[STORAGE_KEY]) {
-        state = { ...state, ...data[STORAGE_KEY] };
-      }
-      migrateLayersToFixed();
-      migrateLayersToDocumentCoords();
+  async function loadState() {
+    const before = revision;
+    try {
+      const data = await chrome.storage.local.get(STORAGE_KEY);
+      if (before !== revision || savePending || writeInFlight || endDrag) return;
+      if (data[STORAGE_KEY]) state = { ...state, ...data[STORAGE_KEY] };
+      stateLoaded = true;
+      const fixed = migrateLayersToFixed();
+      const documentCoords = migrateLayersToDocumentCoords();
+      if (fixed || documentCoords) persistState();
       renderOverlays();
       renderPanelUI();
-    });
+    } catch (error) {
+      reportSaveError('Could not load saved layers. Reload this page to retry.');
+    }
   }
 
   function migrateLayersToFixed() {
@@ -98,7 +117,7 @@
       layer.fixedMigrated = true;
       changed = true;
     });
-    if (changed) persistState();
+    return changed;
   }
 
   function migrateLayersToDocumentCoords() {
@@ -113,33 +132,65 @@
       layer.docMigrated = true;
       changed = true;
     });
-    if (changed) persistState();
+    return changed;
   }
 
-  // Writes to storage without re-rendering. Used by migrations and drag end.
+  // Batch rapid edits and serialize writes; storage is persistence, not the UI clock.
   function persistState() {
-    chrome.storage.local.set({ [STORAGE_KEY]: state }, () => {
-      // swallow errors
-    });
+    revision++;
+    savePending = true;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(flushState, 100);
   }
 
-  // Writes to storage AND re-renders both overlays and panel UI.
+  function reportSaveError(message) {
+    saveError = message;
+    const status = $p('#saveStatus');
+    if (status) {
+      status.hidden = !message;
+      status.textContent = message;
+    }
+  }
+
+  function flushState(leaving = false) {
+    clearTimeout(saveTimer);
+    // On navigation, submit the latest snapshot after any already-issued write:
+    // this document's callbacks may never run again to drain the queue.
+    if (!savePending || (writeInFlight && leaving !== true) || !stateLoaded) return;
+    savePending = false;
+    writeInFlight = true;
+    try {
+      chrome.storage.local.set({ [STORAGE_KEY]: { ...state, _writer: WRITER_ID } }, () => {
+        writeInFlight = false;
+        if (chrome.runtime.lastError) {
+          savePending = true;
+          reportSaveError('Changes are not saved. Click here to retry.');
+          return;
+        }
+        reportSaveError('');
+        if (savePending) flushState();
+      });
+    } catch (error) {
+      writeInFlight = false;
+      savePending = true;
+      reportSaveError('Extension connection lost. Reload this page before editing.');
+    }
+  }
+
   function saveState() {
     persistState();
     renderOverlays();
     renderPanelUI();
   }
 
-  /* ---------- Storage listener (handles external changes) ---------- */
   function setupStorageListener() {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local') return;
-      if (!changes[STORAGE_KEY]) return;
-      const newVal = changes[STORAGE_KEY].newValue;
-      if (!newVal) return;
-      // Ignore during drag so a late storage event can't rewind position.
-      if (isDragging || isDraggingGuide) return;
-      state = { ...state, ...newVal };
+      const next = changes[STORAGE_KEY]?.newValue;
+      // Ignore our own delayed echoes and protect uncommitted local edits.
+      if (!next || next._writer === WRITER_ID || savePending || writeInFlight || endDrag) return;
+      revision++;
+      state = { ...state, ...next };
       renderOverlays();
       renderPanelUI();
     });
@@ -155,7 +206,7 @@
         togglePanel();
         sendResponse({ ok: true });
       } else if (msg.type === 'CLOSE_PANEL') {
-        if (panelContainer) panelContainer.classList.add('pp-hidden');
+        closePanel();
         sendResponse({ ok: true });
       } else if (msg.type === 'ALIGN_ORIGIN') {
         alignLayer(msg.origin);
@@ -167,7 +218,7 @@
 
   function alignLayer(originStr, targetLayerIndex = state.selectedLayerIndex) {
     const layer = state.layers[targetLayerIndex];
-    if (!layer || !container) return;
+    if (!layer || layer.locked || !container) return;
 
     const img = container.querySelector(`img[data-index="${targetLayerIndex}"]`);
     if (!img) return;
@@ -215,8 +266,15 @@
 
   /* ---------- Panel (Shadow DOM) ---------- */
   async function ensurePanel() {
-    if (panelContainer) return;
-    if (!panelInitPromise) panelInitPromise = createPanel();
+    if (!panelInitPromise) {
+      panelInitPromise = createPanel().catch((error) => {
+        panelContainer?.remove();
+        panelContainer = null;
+        panelShadow = null;
+        panelInitPromise = null;
+        throw error;
+      });
+    }
     await panelInitPromise;
   }
 
@@ -248,6 +306,7 @@
         justify-content: center;
         border-bottom: 1px solid rgba(255, 255, 255, 0.05);
         user-select: none;
+        touch-action: none;
         flex-shrink: 0;
       }
       #pp-panel-drag-header:active { cursor: grabbing; }
@@ -299,56 +358,116 @@
     }
     panelShadow.appendChild(popupHost);
 
+    popupHost.querySelectorAll('img[src]').forEach((img) => {
+      img.src = chrome.runtime.getURL(img.getAttribute('src'));
+    });
     document.documentElement.appendChild(panelContainer);
 
-    setupPanelDrag(header, popupHost);
+    setupPanelDrag(header);
     setupPanelEvents();
     setupPanelDragDrop();
+    reportSaveError(saveError);
     renderPanelUI();
   }
 
   async function togglePanel() {
-    await ensurePanel();
-    panelContainer.classList.toggle('pp-hidden');
+    try {
+      await ensurePanel();
+      if (!panelContainer.classList.contains('pp-hidden')) closePanel();
+      else {
+        panelContainer.classList.remove('pp-hidden');
+        clampPanel();
+      }
+    } catch (error) {
+      console.warn('Could not open OnePixelOkGoGo:', error);
+    }
   }
 
-  function setupPanelDrag(header, popupHost) {
-    let isDraggingPanel = false;
-    let panelDragStartX = 0;
-    let panelDragStartY = 0;
-    let panelStartLeft = 0;
-    let panelStartTop = 0;
+  function closePanel() {
+    endDrag?.();
+    panelShadow?.activeElement?.blur();
+    panelContainer?.classList.add('pp-hidden');
+    flushState();
+  }
 
-    header.addEventListener('mousedown', (e) => {
-      isDraggingPanel = true;
-      panelDragStartX = e.clientX;
-      panelDragStartY = e.clientY;
+  function clampPanel(left, top) {
+    if (!panelContainer?.isConnected) return;
+    const x = Math.round(Math.max(0, Math.min(left ?? panelContainer.offsetLeft, window.innerWidth - panelContainer.offsetWidth)));
+    const y = Math.round(Math.max(0, Math.min(top ?? panelContainer.offsetTop, window.innerHeight - panelContainer.offsetHeight)));
+    panelContainer.style.setProperty('right', 'auto', 'important');
+    panelContainer.style.setProperty('left', x + 'px', 'important');
+    panelContainer.style.setProperty('top', y + 'px', 'important');
+  }
+
+  function setupPanelDrag(header) {
+    header.addEventListener('pointerdown', (event) => {
       const rect = panelContainer.getBoundingClientRect();
-      panelStartLeft = rect.left;
-      panelStartTop = rect.top;
-      panelContainer.style.right = 'auto';
-      panelContainer.style.bottom = 'auto';
-      panelContainer.style.left = panelStartLeft + 'px';
-      panelContainer.style.top = panelStartTop + 'px';
-      // Block panel content from receiving events while we drag the chrome.
-      popupHost.style.pointerEvents = 'none';
-      e.preventDefault();
+      startPointerDrag(event, (point) => {
+        clampPanel(rect.left + point.clientX - event.clientX, rect.top + point.clientY - event.clientY);
+      });
     });
+  }
 
-    document.addEventListener('mousemove', (e) => {
-      if (!isDraggingPanel) return;
-      const dx = e.clientX - panelDragStartX;
-      const dy = e.clientY - panelDragStartY;
-      panelContainer.style.left = (panelStartLeft + dx) + 'px';
-      panelContainer.style.top = (panelStartTop + dy) + 'px';
-    });
-
-    document.addEventListener('mouseup', () => {
-      if (isDraggingPanel) {
-        isDraggingPanel = false;
-        popupHost.style.pointerEvents = '';
+  // One pointer lifecycle for the panel, image and guides, including window blur.
+  function startPointerDrag(event, move, done = () => {}) {
+    if (event.button !== 0 || event.isPrimary === false || endDrag) return;
+    event.preventDefault();
+    event.stopPropagation();
+    panelShadow?.activeElement?.blur();
+    const target = event.currentTarget;
+    const pointerId = event.pointerId;
+    let frame = 0;
+    let latest = event;
+    let moved = false;
+    const paint = () => {
+      frame = 0;
+      if (moved) move(latest);
+    };
+    const onMove = (point) => {
+      if (point.pointerId !== pointerId) return;
+      if (point.pointerType === 'mouse' && point.buttons === 0) { finish(); return; }
+      point.preventDefault();
+      point.stopPropagation();
+      latest = point;
+      moved = true;
+      if (!frame) frame = requestAnimationFrame(paint);
+    };
+    const onScroll = () => {
+      moved = true;
+      if (!frame) frame = requestAnimationFrame(paint);
+    };
+    const onEnd = (point) => {
+      if (point.pointerId !== pointerId) return;
+      if (point.type === 'pointerup' && (point.clientX !== latest.clientX || point.clientY !== latest.clientY)) {
+        latest = point;
+        moved = true;
       }
-    });
+      finish();
+    };
+    const finish = () => {
+      if (endDrag !== finish) return;
+      cancelAnimationFrame(frame);
+      paint();
+      endDrag = null;
+      document.removeEventListener('pointermove', onMove, true);
+      document.removeEventListener('pointerup', onEnd, true);
+      document.removeEventListener('pointercancel', onEnd, true);
+      target.removeEventListener('lostpointercapture', onEnd);
+      window.removeEventListener('blur', finish);
+      window.removeEventListener('scroll', onScroll);
+      if (target.hasPointerCapture(pointerId)) target.releasePointerCapture(pointerId);
+      target.classList.remove('pp-dragging');
+      done();
+    };
+    endDrag = finish;
+    target.classList.add('pp-dragging');
+    target.setPointerCapture(pointerId);
+    document.addEventListener('pointermove', onMove, true);
+    document.addEventListener('pointerup', onEnd, true);
+    document.addEventListener('pointercancel', onEnd, true);
+    target.addEventListener('lostpointercapture', onEnd);
+    window.addEventListener('blur', finish);
+    window.addEventListener('scroll', onScroll);
   }
 
   function $p(sel) { return panelShadow ? panelShadow.querySelector(sel) : null; }
@@ -358,6 +477,7 @@
     const verEl = $p('#appVersion');
     if (verEl) verEl.textContent = 'v' + chrome.runtime.getManifest().version;
 
+    $p('#saveStatus').addEventListener('click', flushState);
     const fileInput = $p('#fileInput');
     $p('#btnUpload').addEventListener('click', () => fileInput.click());
     fileInput.addEventListener('change', (e) => {
@@ -375,7 +495,7 @@
     const btnClose = $p('#btnClose');
     if (btnClose) {
       btnClose.addEventListener('click', () => {
-        if (panelContainer) panelContainer.classList.add('pp-hidden');
+        closePanel();
       });
     }
 
@@ -384,11 +504,17 @@
     const inputScale = $p('#inputScale');
     const opacitySlider = $p('#opacitySlider');
 
-    inputX.addEventListener('input', () => updateSelectedField('offsetX', Number(inputX.value)));
-    inputY.addEventListener('input', () => updateSelectedField('offsetY', Number(inputY.value)));
-    inputScale.addEventListener('input', () => {
-      const v = parseFloat(inputScale.value);
-      if (!isNaN(v) && v >= 0.001) updateSelectedField('scale', Math.round(v * 1000) / 1000);
+    [[inputX, 'offsetX'], [inputY, 'offsetY'], [inputScale, 'scale']].forEach(([input, key]) => {
+      input.addEventListener('input', () => {
+        const value = input.valueAsNumber;
+        if (!Number.isFinite(value) || (key === 'scale' && value < 0.001)) return;
+        updateSelectedField(key, key === 'scale' ? Math.round(value * 1000) / 1000 : value);
+      });
+      input.addEventListener('blur', () => {
+        const layer = selectedLayer();
+        if (layer) input.value = layer[key];
+        flushState();
+      });
     });
 
     opacitySlider.addEventListener('input', () => {
@@ -537,26 +663,24 @@
       inverted: false,
       opacity: 1,
       origin: 'top',
-      offsetX: 0,
-      offsetY: 0,
+      offsetX: Math.round((window.innerWidth - opts.naturalWidth) / 2 + window.scrollX),
+      offsetY: Math.round(window.scrollY),
       scale: 1,
-      isNew: true,
+      fixedMigrated: true,
+      docMigrated: true,
     });
     state.selectedLayerIndex = state.layers.length - 1;
     saveState();
   }
 
   function deleteSelected() {
-    const idx = state.selectedLayerIndex;
-    if (idx < 0 || idx >= state.layers.length) return;
-    state.layers.splice(idx, 1);
-    state.selectedLayerIndex = state.layers.length ? Math.min(idx, state.layers.length - 1) : -1;
-    saveState();
+    deleteLayerByIndex(state.selectedLayerIndex);
   }
 
   function deleteLayerByIndex(idx) {
     if (idx < 0 || idx >= state.layers.length) return;
     state.layers.splice(idx, 1);
+    if (idx < state.selectedLayerIndex) state.selectedLayerIndex--;
     state.selectedLayerIndex = state.layers.length
       ? Math.min(state.selectedLayerIndex, state.layers.length - 1)
       : -1;
@@ -595,17 +719,19 @@
 
   function resetSelectedPosition() {
     const layer = selectedLayer();
-    if (!layer) return;
+    if (!layer || layer.locked) return;
     layer.offsetX = 0;
     layer.offsetY = 0;
     layer.scale = 1;
+    layer.origin = null;
     saveState();
   }
 
   function updateSelectedField(key, value) {
     const layer = selectedLayer();
-    if (!layer) return;
+    if (!layer || layer.locked || !Number.isFinite(value)) return;
     layer[key] = value;
+    layer.origin = null;
     saveState();
   }
 
@@ -631,7 +757,7 @@
   /* ---------- Guides (panel side) ---------- */
   function addGuide(axis) {
     if (!state.guides) state.guides = [];
-    state.guides.push({ id: crypto.randomUUID(), axis, pos: null });
+    state.guides.push({ id: crypto.randomUUID(), axis, pos: Math.round((axis === 'h' ? window.innerHeight : window.innerWidth) / 2) });
     saveState();
   }
 
@@ -659,101 +785,48 @@
   /* ---------- Render: overlay layers ---------- */
   function renderOverlays() {
     if (!container) createContainer();
-    container.innerHTML = '';
-
     renderGuides();
-
-    if (!state.allVisible) return;
-    if (state.selectedLayerIndex < 0) return;
-
-    const layer = state.layers[state.selectedLayerIndex];
-    const index = state.selectedLayerIndex;
-
-    if (!layer || !layer.visible || !layer.imageData) return;
-
-    const img = document.createElement('img');
-    img.src = layer.imageData;
-    img.className = 'pp-layer-img';
-    img.dataset.index = index;
-    img.draggable = false;
-    img.alt = '';
-
+    const layer = selectedLayer();
+    if (!state.allVisible || !layer?.visible || !layer.imageData) {
+      container.replaceChildren();
+      return;
+    }
+    let img = container.firstElementChild;
+    if (!img || img.dataset.layerId !== layer.id) {
+      img = document.createElement('img');
+      img.className = 'pp-layer-img pp-selected';
+      img.dataset.layerId = layer.id;
+      img.src = layer.imageData;
+      img.draggable = false;
+      img.alt = '';
+      img.addEventListener('pointerdown', (event) => onLayerDragStart(event, Number(img.dataset.index)));
+      container.replaceChildren(img);
+    }
+    img.dataset.index = state.selectedLayerIndex;
+    img.classList.toggle('pp-draggable', !layer.locked);
     img.style.setProperty('opacity', layer.opacity, 'important');
-
-    if (layer.inverted) {
-      img.style.setProperty('filter', 'invert(100%)', 'important');
-    } else {
-      img.style.removeProperty('filter');
-    }
-
-    const applyStyles = () => {
-      const naturalW = img.naturalWidth || layer.naturalWidth || 0;
-      const naturalH = img.naturalHeight || layer.naturalHeight || 0;
-      const scale = layer.scale || 1;
-
-      img.style.setProperty('width', naturalW + 'px', 'important');
-      img.style.setProperty('height', naturalH + 'px', 'important');
-      img.style.setProperty('transform', 'scale(' + scale + ')', 'important');
-
-      if (layer.isNew) {
-        layer.isNew = false;
-        layer.naturalWidth = naturalW;
-        layer.naturalHeight = naturalH;
-
-        const vw = window.innerWidth;
-        const sx = window.scrollX || 0;
-        const sy = window.scrollY || 0;
-        const iw = naturalW * scale;
-
-        layer.offsetX = Math.round((vw - iw) / 2 + sx);
-        layer.offsetY = sy;
-        layer.fixedMigrated = true;
-        layer.docMigrated = true;
-        layer.origin = 'top';
-
-        if (state.layers[index] && state.layers[index] !== layer) {
-          state.layers[index].offsetX = layer.offsetX;
-          state.layers[index].offsetY = layer.offsetY;
-          state.layers[index].origin = layer.origin;
-          state.layers[index].isNew = false;
-          state.layers[index].naturalWidth = naturalW;
-          state.layers[index].naturalHeight = naturalH;
-          state.layers[index].fixedMigrated = true;
-          state.layers[index].docMigrated = true;
-        }
-        saveState();
-      }
-
-      const currentLayer = state.layers[index] || layer;
-      const left = currentLayer.offsetX || 0;
-      const top = currentLayer.offsetY || 0;
-
-      img.style.setProperty('left', left + 'px', 'important');
-      img.style.setProperty('top', top + 'px', 'important');
-    };
-
-    if (img.complete && img.naturalWidth) {
-      applyStyles();
-    } else {
-      img.addEventListener('load', applyStyles, { once: true });
-    }
-
-    if (!layer.locked) {
-      img.classList.add('pp-draggable');
-      img.addEventListener('mousedown', (e) => onLayerDragStart(e, index), true);
-    }
-    img.classList.add('pp-selected');
-    container.appendChild(img);
+    img.style.setProperty('filter', layer.inverted ? 'invert(100%)' : 'none', 'important');
+    img.style.setProperty('width', layer.naturalWidth + 'px', 'important');
+    img.style.setProperty('height', layer.naturalHeight + 'px', 'important');
+    img.style.setProperty('transform', 'scale(' + layer.scale + ')', 'important');
+    img.style.setProperty('left', layer.offsetX + 'px', 'important');
+    img.style.setProperty('top', layer.offsetY + 'px', 'important');
   }
 
   /* ---------- Render: overlay guides ---------- */
   function renderGuides() {
     if (!guidesContainer) createGuidesContainer();
-    guidesContainer.innerHTML = '';
-
-    if (state.guidesVisible === false) return;
+    if (state.guidesVisible === false) {
+      guidesContainer.replaceChildren();
+      return;
+    }
 
     const guides = state.guides || [];
+    const ids = new Set(guides.map(g => g.id));
+    guidesContainer.querySelectorAll('[data-guide-id]').forEach(el => {
+      if (!ids.has(el.dataset.guideId)) el.remove();
+    });
+    guidesContainer.querySelectorAll('.pp-guide-spacing').forEach(el => el.remove());
     if (!guides.length) return;
 
     const vw = window.innerWidth;
@@ -776,12 +849,19 @@
 
     const hGuides = guides.filter((g) => g.axis === 'h').slice().sort((a, b) => a.pos - b.pos);
     const vGuides = guides.filter((g) => g.axis === 'v').slice().sort((a, b) => a.pos - b.pos);
+    const lines = new Map(Array.from(guidesContainer.querySelectorAll('.pp-guide'), el => [el.dataset.guideId, el]));
+    const labels = new Map(Array.from(guidesContainer.querySelectorAll('.pp-guide-label'), el => [el.dataset.guideId, el]));
 
     guides.forEach((g) => {
-      const el = document.createElement('div');
-      el.className = 'pp-guide ' + (g.axis === 'h' ? 'pp-guide-h' : 'pp-guide-v');
-      if (locked) el.classList.add('pp-guide-locked');
-      el.dataset.guideId = g.id;
+      let el = lines.get(g.id);
+      if (!el) {
+        el = document.createElement('div');
+        el.dataset.guideId = g.id;
+        el.addEventListener('pointerdown', (event) => onGuideDragStart(event, g.id));
+        guidesContainer.appendChild(el);
+      }
+      el.classList.add('pp-guide', g.axis === 'h' ? 'pp-guide-h' : 'pp-guide-v');
+      el.classList.toggle('pp-guide-locked', locked);
 
       if (g.axis === 'h') {
         el.style.setProperty('top', (g.pos - Math.floor(lineWidth / 2)) + 'px', 'important');
@@ -791,8 +871,13 @@
         el.style.setProperty('border-left', `${lineWidth}px ${lineStyle} ${lineColor}`, 'important');
       }
 
-      const label = document.createElement('div');
-      label.className = 'pp-guide-label';
+      let label = labels.get(g.id);
+      if (!label) {
+        label = document.createElement('div');
+        label.className = 'pp-guide-label';
+        label.dataset.guideId = g.id;
+        guidesContainer.appendChild(label);
+      }
       label.textContent = (g.axis === 'h' ? 'y: ' : 'x: ') + Math.round(g.pos) + 'px';
       label.style.setProperty('background', lineColor, 'important');
       if (g.axis === 'h') {
@@ -802,12 +887,6 @@
         label.style.setProperty('left', (g.pos + 4) + 'px', 'important');
         label.style.setProperty('top', '8px', 'important');
       }
-
-      if (!locked) {
-        el.addEventListener('mousedown', (e) => onGuideDragStart(e, g.id));
-      }
-      guidesContainer.appendChild(el);
-      guidesContainer.appendChild(label);
     });
 
     function addSpacingLabel(axis, list) {
@@ -847,7 +926,9 @@
     if (layerCount) layerCount.textContent = count;
     if (emptyHint) emptyHint.style.display = count ? 'none' : '';
 
-    if (layerGrid) {
+    const signature = JSON.stringify([state.selectedLayerIndex, state.layers.map(layer => [layer.id, layer.name, layer.locked, layer.visible])]);
+    if (layerGrid && signature !== layerListSignature) {
+      layerListSignature = signature;
       layerGrid.querySelectorAll('.pp-layer-item').forEach((el) => el.remove());
 
       state.layers.forEach((layer, idx) => {
@@ -881,11 +962,12 @@
           item.appendChild(badge);
         }
 
-        const deleteIcon = document.createElement('span');
+        const deleteIcon = document.createElement('button');
         deleteIcon.className = 'pp-layer-delete-icon';
         deleteIcon.innerHTML =
           '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>';
         deleteIcon.title = 'Delete layer';
+        deleteIcon.setAttribute('aria-label', 'Delete ' + layer.name);
         deleteIcon.addEventListener('click', (e) => {
           e.stopPropagation();
           deleteLayerByIndex(idx);
@@ -908,6 +990,10 @@
       if (btnShow) btnShow.classList.toggle('pp-ctrl-active', layer.visible);
       if (btnLock) btnLock.classList.toggle('pp-ctrl-active', layer.locked);
       if (btnInvert) btnInvert.classList.toggle('pp-ctrl-active', !!layer.inverted);
+      [[btnShow, layer.visible], [btnLock, layer.locked], [btnInvert, !!layer.inverted]].forEach(([button, pressed]) => {
+        button?.setAttribute('aria-pressed', String(pressed));
+      });
+      $$p('#inputX, #inputY, #inputScale, .pp-arrow-btn, #btnReset').forEach(el => { el.disabled = !!layer.locked; });
 
       $$p('.pp-arrow-btn').forEach((btn) => {
         btn.classList.toggle('active', btn.dataset.origin === layer.origin);
@@ -964,115 +1050,62 @@
     if (guidesEmptyHint) guidesEmptyHint.style.display = guides.length ? 'none' : '';
     if (!guideList) return;
 
-    guideList.querySelectorAll('.pp-guide-item').forEach((el) => el.remove());
-
-    guides.forEach((g) => {
-      const row = document.createElement('div');
-      row.className = 'pp-guide-item';
-
-      const axis = document.createElement('span');
-      axis.className = 'pp-guide-axis';
-      axis.textContent = g.axis === 'h' ? 'H' : 'V';
-
-      const pos = document.createElement('span');
-      pos.className = 'pp-guide-pos';
-      pos.textContent = g.pos == null ? '— centered —' : `${g.axis === 'h' ? 'y' : 'x'} = ${Math.round(g.pos)}px`;
-
-      const del = document.createElement('button');
-      del.className = 'pp-guide-delete';
-      del.title = 'Delete guide';
-      del.textContent = '×';
-      del.addEventListener('click', () => deleteGuideById(g.id));
-
-      row.appendChild(axis);
-      row.appendChild(pos);
-      row.appendChild(del);
-      guideList.appendChild(row);
+    const signature = JSON.stringify(guides.map(g => [g.id, g.axis]));
+    if (signature !== guideListSignature) {
+      guideListSignature = signature;
+      guideList.querySelectorAll('.pp-guide-item').forEach((el) => el.remove());
+      guides.forEach((g) => {
+        const row = document.createElement('div');
+        row.className = 'pp-guide-item';
+        const axis = document.createElement('span');
+        axis.className = 'pp-guide-axis';
+        axis.textContent = g.axis === 'h' ? 'H' : 'V';
+        const pos = document.createElement('span');
+        pos.className = 'pp-guide-pos';
+        const del = document.createElement('button');
+        del.className = 'pp-guide-delete';
+        del.title = 'Delete guide';
+        del.setAttribute('aria-label', 'Delete ' + (g.axis === 'h' ? 'horizontal' : 'vertical') + ' guide');
+        del.textContent = '×';
+        del.addEventListener('click', () => deleteGuideById(g.id));
+        row.append(axis, pos, del);
+        guideList.appendChild(row);
+      });
+    }
+    guideList.querySelectorAll('.pp-guide-pos').forEach((el, index) => {
+      const g = guides[index];
+      el.textContent = `${g.axis === 'h' ? 'y' : 'x'} = ${Math.round(g.pos)}px`;
     });
   }
 
-  /* ---------- Guide drag (overlay side) ---------- */
-  function onGuideDragStart(e, guideId) {
-    e.preventDefault();
-    e.stopPropagation();
-    isDraggingGuide = true;
-    dragGuideId = guideId;
-    const el = guidesContainer.querySelector(`.pp-guide[data-guide-id="${guideId}"]`);
-    if (el) el.classList.add('pp-dragging');
-    document.addEventListener('mousemove', onGuideDragMove, true);
-    document.addEventListener('mouseup', onGuideDragEnd, true);
+  /* ---------- Overlay dragging ---------- */
+  function onGuideDragStart(event, guideId) {
+    const guide = state.guides.find(g => g.id === guideId);
+    if (!guide || state.guidesLocked) return;
+    const start = guide.pos;
+    const coordinate = guide.axis === 'h' ? 'clientY' : 'clientX';
+    startPointerDrag(event, (point) => {
+      const limit = guide.axis === 'h' ? window.innerHeight : window.innerWidth;
+      guide.pos = Math.round(Math.max(0, Math.min(limit, start + point[coordinate] - event[coordinate])));
+      renderGuides();
+      renderPanelGuides();
+    }, () => { saveState(); flushState(); });
   }
 
-  function onGuideDragMove(e) {
-    if (!isDraggingGuide || !dragGuideId) return;
-    const guide = (state.guides || []).find((g) => g.id === dragGuideId);
-    if (!guide) return;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    if (guide.axis === 'h') {
-      guide.pos = Math.max(0, Math.min(vh, e.clientY));
-    } else {
-      guide.pos = Math.max(0, Math.min(vw, e.clientX));
-    }
-    renderGuides();
-  }
-
-  function onGuideDragEnd() {
-    if (!isDraggingGuide) return;
-    isDraggingGuide = false;
-    dragGuideId = null;
-    document.removeEventListener('mousemove', onGuideDragMove, true);
-    document.removeEventListener('mouseup', onGuideDragEnd, true);
-    saveState();
-  }
-
-  /* ---------- Layer drag (overlay side) ---------- */
-  function onLayerDragStart(e, index) {
+  function onLayerDragStart(event, index) {
     const layer = state.layers[index];
     if (!layer || layer.locked) return;
-
-    e.preventDefault();
-    e.stopPropagation();
-
-    isDragging = true;
-    dragLayerIndex = index;
-    dragStartX = e.clientX + (window.scrollX || 0);
-    dragStartY = e.clientY + (window.scrollY || 0);
-    dragLayerOffsetX = layer.offsetX || 0;
-    dragLayerOffsetY = layer.offsetY || 0;
-
-    if (state.selectedLayerIndex !== index) {
-      state.selectedLayerIndex = index;
-      container.querySelectorAll('.pp-layer-img').forEach((el) => el.classList.remove('pp-selected'));
-      const activeImg = container.querySelector(`img[data-index="${index}"]`);
-      if (activeImg) activeImg.classList.add('pp-selected');
-    }
-
-    const dragImg = container.querySelector(`img[data-index="${index}"]`);
-
-    const onMove = (ev) => {
-      if (!isDragging) return;
-      const dx = (ev.clientX + (window.scrollX || 0)) - dragStartX;
-      const dy = (ev.clientY + (window.scrollY || 0)) - dragStartY;
-      const newX = dragLayerOffsetX + dx;
-      const newY = dragLayerOffsetY + dy;
-      state.layers[dragLayerIndex].offsetX = newX;
-      state.layers[dragLayerIndex].offsetY = newY;
-      if (dragImg) {
-        dragImg.style.setProperty('left', newX + 'px', 'important');
-        dragImg.style.setProperty('top', newY + 'px', 'important');
-      }
-    };
-
-    const onUp = () => {
-      isDragging = false;
-      document.removeEventListener('mousemove', onMove, true);
-      document.removeEventListener('mouseup', onUp, true);
-      saveState();
-    };
-
-    document.addEventListener('mousemove', onMove, true);
-    document.addEventListener('mouseup', onUp, true);
+    const startX = event.clientX + window.scrollX;
+    const startY = event.clientY + window.scrollY;
+    const offsetX = layer.offsetX;
+    const offsetY = layer.offsetY;
+    startPointerDrag(event, (point) => {
+      layer.offsetX = Math.round(offsetX + point.clientX + window.scrollX - startX);
+      layer.offsetY = Math.round(offsetY + point.clientY + window.scrollY - startY);
+      layer.origin = null;
+      renderOverlays();
+      renderPanelUI();
+    }, () => { saveState(); flushState(); });
   }
 
   /* ---------- Keyboard ---------- */
@@ -1080,6 +1113,10 @@
     document.addEventListener(
       'keydown',
       (e) => {
+        if (e.isComposing || endDrag) return;
+        const editing = e.composedPath().some(el => el instanceof Element &&
+          (el.matches('input, textarea, select, [role="textbox"]') || el.isContentEditable));
+        if (editing) return;
         const mod = e.metaKey || e.ctrlKey;
 
         // Cmd/Ctrl + Alt + S — guides tab toggles guides visibility, else layer.
@@ -1113,15 +1150,14 @@
         }
 
         if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
-          // Let the Scale input's native up/down work when it's focused.
-          const ae = panelShadow ? panelShadow.activeElement : null;
-          if (ae && ae.id === 'inputScale') return;
+          if (mod || e.altKey || activeTab !== 'layers') return;
 
           const layer = selectedLayer();
-          if (!layer) return;
+          if (!layer || layer.locked) return;
           if (!state.allVisible || !layer.visible) return;
 
           e.preventDefault();
+          layer.origin = null;
           const step = e.shiftKey ? 10 : 1;
           if (e.key === 'ArrowUp') layer.offsetY = (layer.offsetY || 0) - step;
           if (e.key === 'ArrowDown') layer.offsetY = (layer.offsetY || 0) + step;
@@ -1133,9 +1169,6 @@
       true
     );
   }
-
-  /* ---------- Resize ---------- */
-  window.addEventListener('resize', () => renderOverlays());
 
   /* ---------- Bootstrap ---------- */
   function start() {
@@ -1149,9 +1182,12 @@
   chrome.runtime.sendMessage({ type: 'GET_TAB_ID' }, (res) => {
     if (chrome.runtime.lastError) {
       console.warn('GET_TAB_ID failed:', chrome.runtime.lastError.message);
+      globalThis.__onePixelLoaded = false;
+      return;
     } else if (res && res.tabId) {
       STORAGE_KEY = 'pp_data_' + res.tabId;
     }
+    if (!STORAGE_KEY) { globalThis.__onePixelLoaded = false; return; }
     start();
   });
 })();
